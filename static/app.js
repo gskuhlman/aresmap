@@ -155,7 +155,7 @@
           "Map library: " + (window.maplibregl ? "loaded" : "missing") + "\n" +
           "PMTiles library: " + (window.pmtiles ? "loaded" : "missing") + "\n\n" +
           "If WebGL is unavailable, try Chrome/Edge/Firefox with hardware acceleration. " +
-          "If libraries are missing, check that this page was loaded from eiedn-app1 (not opened as a local file).");
+          "If libraries are missing, check that this page was loaded from the map server (not opened as a local file).");
       }
     }, 15000);
 

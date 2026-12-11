@@ -2,16 +2,16 @@
 
 A self-hosted, offline-capable web map for ARES-style emergency and AREDN team
 use: shared pins, notes, hazards, resources, shelters, staging areas, and
-damage assessments on one team map. It runs entirely on your own server (for
-the EIEDN team, that is `eiedn-app1`): no internet connection, cloud account,
-or external tile service is needed by the browser.
+damage assessments on one team map. It runs entirely on your own server:
+no internet connection, cloud account, or external tile service is needed by
+the browser.
 
 - **Basemap:** Protomaps vector tiles, Linn County extract (`tiles/linn.pmtiles`)
 - **Renderer:** MapLibre GL JS 4.7.1 (vendored locally)
 - **Backend:** Python 3 standard library + SQLite, no extra packages
 - **Frontend:** plain HTML/CSS/JS, optional PWA app-shell cache
 - **Default port:** `8090`
-- **Suggested URL after install:** `http://eiedn-app1/map/`
+- **Suggested URL after install:** `http://<<FQDN>>/map/`
 
 ## What works
 
@@ -39,7 +39,7 @@ The map can be tested without root:
 ```bash
 cd /home/eiedn/aredn-map
 python3 app.py --port 8090
-# open http://eiedn-app1:8090/
+# open http://<<FQDN>>:8090/
 ```
 
 To install the systemd service and the Apache `/map/` proxy, run the installer
@@ -67,10 +67,12 @@ to match your user, paths, and service name before running it.
 
 Resulting URLs:
 
-- Direct: `http://eiedn-app1:8090/`
-- Apache: `http://eiedn-app1/map/`
+- Direct: `http://<<FQDN>>:8090/`
+- Apache: `http://<<FQDN>>/map/`
 
-`http://10.42.92.119:8090/` and `http://10.42.92.119/map/` also work.
+`<<FQDN>>` and `<<SERVER_IP>>` are placeholders — use your server's DNS
+name (add it to `/etc/hosts` or your router's DNS if needed) or its IP
+address, e.g. `http://<<SERVER_IP>>:8090/` and `http://<<SERVER_IP>>/map/`.
 
 ## Service management
 
