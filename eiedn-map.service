@@ -1,0 +1,30 @@
+[Unit]
+Description=EIEDN Linn County offline field map
+Documentation=file:///home/eiedn/aredn-map/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=eiedn
+Group=eiedn
+WorkingDirectory=/home/eiedn/aredn-map
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /home/eiedn/aredn-map/app.py --host 0.0.0.0 --port 8090
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+UMask=0022
+
+# Hardening: the service only needs to write the data directory.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictSUIDSGID=true
+ReadWritePaths=/home/eiedn/aredn-map/data
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,26 @@
+// EIEDN field map: allow user "eiedn" to manage eiedn-map.service
+// without an admin password prompt.
+//
+// Scope is deliberately narrow: one user, one unit. The
+// org.freedesktop.systemd1.manage-units action covers start/stop/
+// restart/reload for the unit named in the "unit" lookup, so this
+// permits plain "systemctl restart eiedn-map" (and start/stop) for
+// that service only. Managing any other unit, editing unit files, or
+// daemon-reload still requires admin authentication.
+//
+// Install (one-time, as root):
+//   install -D -m 0644 polkit-eiedn-map.rules /etc/polkit-1/rules.d/00-eiedn-map.rules
+//
+// Remove:
+//   rm /etc/polkit-1/rules.d/00-eiedn-map.rules
+//
+// The 00- prefix makes polkit evaluate this rule before the
+// distribution rules in /usr/share/polkit-1/rules.d.
+
+polkit.addRule(function(action, subject) {
+    if (subject.user == "eiedn" &&
+        action.id == "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") == "eiedn-map.service") {
+        return polkit.Result.YES;
+    }
+});

@@ -1,0 +1,13 @@
+# Live team data — never publish. Contains the SQLite database of map
+# entries (titles, addresses, notes, damage assessments) and uploaded photos.
+data/
+
+# Regenerable artifacts (17 MB basemap + pmtiles tool binaries).
+# The README documents how to create tiles/linn.pmtiles with one command.
+tiles/
+bin/
+
+# Python / OS noise
+__pycache__/
+*.pyc
+.DS_Store
