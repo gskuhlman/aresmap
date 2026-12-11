@@ -47,6 +47,11 @@
     lastLoaded: null,
     pollTimer: null,
     mapLoaded: false,
+    event: null,          // active event object, or null when none is running
+    eventInfo: null,       // last /api/event payload (counts, last event)
+    eventSeen: false,      // true once the first event state has been observed
+    viewEventId: null,     // set while viewing a past event's map (read-only)
+    viewEventName: "",
   };
 
   const els = {};
@@ -83,6 +88,8 @@
       "f-loss", "f-team", "f-photo", "photo-remove", "photo-preview",
       "photo-preview-img", "photo-preview-name", "coords-line", "form-error",
       "delete-btn", "cancel-btn", "save-btn", "toast",
+      "event-chip", "event-chip-text", "events-btn", "event-modal",
+      "event-modal-title", "event-modal-close", "event-modal-body",
     ];
     ids.forEach((id) => { els[id.replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = document.getElementById(id); });
   }
@@ -352,7 +359,10 @@
       let data = null;
       try { data = text ? JSON.parse(text) : null; } catch (_) { /* non-JSON */ }
       if (!res.ok) {
-        throw new Error((data && data.error) || ("Request failed (" + res.status + ")"));
+        const err = new Error((data && data.error) || ("Request failed (" + res.status + ")"));
+        err.status = res.status;
+        err.data = data;
+        throw err;
       }
       return data;
     } finally {
@@ -363,11 +373,15 @@
   async function refreshFeatures(opts) {
     opts = opts || {};
     try {
-      const fc = await api("api/features");
+      const featuresUrl = state.viewEventId != null
+        ? "api/features?event_id=" + state.viewEventId
+        : "api/features";
+      const [info, fc] = await Promise.all([api("api/event"), api(featuresUrl)]);
       state.features = (fc && fc.features) || [];
       state.byId = new Map(state.features.map((f) => [Number(f.properties.id), f]));
       state.lastLoaded = new Date();
       setConnection(true);
+      applyEventInfo(info, opts);
       updateMapData();
       renderAll();
       if (!opts.silent && !opts.initial) toast("Map entries refreshed");
@@ -392,6 +406,354 @@
     els.connectionDot.classList.toggle("bad", !ok);
     els.connectionText.textContent = ok ? "Connected" : "Server unreachable";
     els.lastUpdated.textContent = ok && state.lastLoaded ? "Updated " + relTime(state.lastLoaded) : "—";
+  }
+
+  /* ---------------- Events ---------------- */
+
+  const TL_LABEL = {
+    event_started: "Started",
+    event_stopped: "Stopped",
+    feature_created: "Added",
+    feature_updated: "Updated",
+    feature_resolved: "Resolved",
+    feature_deleted: "Deleted",
+    features_imported: "Imported",
+  };
+
+  function applyEventInfo(info, opts) {
+    const prev = state.event;
+    state.eventInfo = info || {};
+    state.event = state.eventInfo.event || null;
+    const changed = (!prev && state.event) || (prev && !state.event) ||
+      (prev && state.event && prev.id !== state.event.id);
+    const first = !state.eventSeen;
+    state.eventSeen = true;
+    updateEventUi();
+    if (changed && !first && !opts.noToast) {
+      toast(state.event
+        ? "Event started: " + state.event.name
+        : "Event stopped" + (prev ? ": " + prev.name : ""));
+    }
+  }
+
+  function canEditNow() {
+    if (!state.event) return false;
+    return state.viewEventId == null || state.viewEventId === state.event.id;
+  }
+
+  function ensureEditable() {
+    if (canEditNow()) return true;
+    if (state.viewEventId != null) {
+      toast("You are viewing a closed event. Return to the active event to edit.", true);
+    } else {
+      toast("No active event. Start one from the button in the top bar first.", true);
+    }
+    return false;
+  }
+
+  function updateEventUi() {
+    const active = !!state.event;
+    const viewingPast = state.viewEventId != null && state.viewEventId !== (state.event && state.event.id);
+    const canEdit = active && !viewingPast;
+    if (els.addPinBtn) els.addPinBtn.disabled = !canEdit;
+    if (els.drawLineBtn) els.drawLineBtn.disabled = !canEdit;
+    if (els.drawAreaBtn) els.drawAreaBtn.disabled = !canEdit;
+    if (els.importBtn) els.importBtn.disabled = !canEdit;
+
+    let text;
+    if (viewingPast) {
+      text = "Viewing: " + (state.viewEventName || "past event");
+    } else if (state.event) {
+      const un = state.eventInfo && state.eventInfo.unresolved;
+      text = state.event.name + (un ? " · " + un + " open" : "");
+    } else {
+      const last = state.eventInfo && state.eventInfo.last;
+      text = last ? "Event closed — start a new one" : "No event yet";
+    }
+    if (els.eventChipText) els.eventChipText.textContent = text;
+    if (els.eventChip) {
+      els.eventChip.classList.toggle("active", active && !viewingPast);
+      els.eventChip.classList.toggle("viewing", !!viewingPast);
+    }
+  }
+
+  function openEventPanel(mode) {
+    renderEventPanel(mode || (state.event ? "current" : "start"));
+    els.eventModal.hidden = false;
+  }
+
+  function closeEventModal() {
+    if (els.eventModal) els.eventModal.hidden = true;
+  }
+
+  function panelButton(action, label, cls, arg) {
+    return '<button class="btn tiny ' + (cls || "") + '" type="button" data-ev="' + action + '"' +
+      (arg != null ? ' data-arg="' + esc(String(arg)) + '"' : "") + ">" + esc(label) + "</button>";
+  }
+
+  async function renderEventPanel(mode, data) {
+    mode = mode || (state.event ? "current" : "start");
+    els.eventModalTitle.textContent = "Events";
+    const body = els.eventModalBody;
+
+    if (mode === "current" && state.event) {
+      const info = state.eventInfo || {};
+      body.innerHTML =
+        '<div class="ev-current">' +
+        '<div class="ev-name">' + esc(state.event.name) + "</div>" +
+        '<div class="ev-meta">Started ' + esc(fmtDateTime(state.event.started_at)) +
+        (info.unresolved
+          ? ' · <strong>' + info.unresolved + " unresolved</strong>"
+          : " · all entries resolved") + "</div>" +
+        (state.event.description
+          ? '<div class="ev-desc">' + esc(state.event.description) + "</div>"
+          : "") +
+        '<div class="ev-actions">' +
+        panelButton("stop", "Stop event…", "danger", state.event.id) +
+        panelButton("timeline", "View timeline", "", state.event.id) +
+        panelButton("list", "All events") +
+        "</div>" +
+        '<p class="ev-hint">Stopping an event requires every entry in it to be resolved first. The map and timeline are preserved.</p>' +
+        "</div>";
+      return;
+    }
+
+    if (mode === "start") {
+      body.innerHTML =
+        '<form id="event-start-form" novalidate>' +
+        '<label class="field"><span>Event name</span>' +
+        '<input id="ev-name" type="text" maxlength="200" placeholder="e.g. Ice Storm 2026" required></label>' +
+        '<label class="field"><span>Description (optional)</span>' +
+        '<textarea id="ev-desc" rows="2" maxlength="2000" placeholder="What is this activation for?"></textarea></label>' +
+        '<label class="field"><span>Started by (optional)</span>' +
+        '<input id="ev-by" type="text" maxlength="120" placeholder="Callsign or name"></label>' +
+        '<div class="ev-actions">' +
+        '<button class="btn primary" type="submit">Start event</button>' +
+        panelButton("list", "All events") +
+        "</div>" +
+        '<p class="ev-hint">Starting an event begins a fresh map. Entries from previous events stay preserved with their timelines.</p>' +
+        "</form>";
+      const input = $("#ev-name");
+      if (input) setTimeout(() => input.focus(), 40);
+      return;
+    }
+
+    if (mode === "list") {
+      let events;
+      try {
+        events = ((await api("api/events")) || {}).events || [];
+      } catch (err) {
+        body.innerHTML = '<p class="ev-hint">Could not load events: ' + esc(err.message) + "</p>";
+        return;
+      }
+      let rows = "";
+      events.forEach((ev) => {
+        rows +=
+          '<div class="ev-row">' +
+          '<div class="ev-row-main">' +
+          '<span class="ev-name">' + esc(ev.name) + "</span>" +
+          '<span class="ev-dates">' + esc(fmtDateTime(ev.started_at)) +
+          (ev.stopped_at ? " → " + esc(fmtDateTime(ev.stopped_at)) : " · active") + "</span>" +
+          "</div>" +
+          '<div class="ev-row-meta">' + ev.total + " entries · " + ev.unresolved + " unresolved</div>" +
+          '<div class="ev-row-actions">' +
+          (ev.active
+            ? panelButton("stop", "Stop…", "danger", ev.id)
+            : panelButton("view", "View map", "", ev.id)) +
+          panelButton("timeline", "Timeline", "", ev.id) +
+          "</div></div>";
+      });
+      body.innerHTML =
+        '<div class="ev-actions head">' +
+        (state.event ? "" : panelButton("start", "Start event…", "primary")) +
+        (state.viewEventId != null ? panelButton("return", "Return to current view") : "") +
+        "</div>" +
+        (rows || '<p class="ev-hint">No events yet. Start the first one.</p>');
+      return;
+    }
+
+    if (mode === "timeline") {
+      const id = data && data.id;
+      let payload;
+      try {
+        payload = await api("api/events/" + id + "/timeline");
+      } catch (err) {
+        body.innerHTML = '<p class="ev-hint">Could not load timeline: ' + esc(err.message) + "</p>";
+        return;
+      }
+      const ev = payload.event;
+      let items = "";
+      (payload.timeline || []).forEach((t) => {
+        const d = t.details || {};
+        let detail = "";
+        if (d.title) detail = d.title;
+        if (d.count != null && t.action === "event_started") detail = d.count + " entries migrated";
+        if (d.inserted != null) detail = d.inserted + " features imported";
+        if (t.action === "event_stopped" && d.total != null) detail = d.total + " entries total";
+        if (t.action === "event_started" && !detail) detail = d.name || "";
+        items +=
+          '<li class="tl-item tl-' + esc(t.action) + '">' +
+          '<span class="tl-time">' + esc(fmtTimeShort(t.ts)) + "</span>" +
+          '<span class="tl-action">' + esc(TL_LABEL[t.action] || t.action) + "</span>" +
+          '<span class="tl-detail">' + esc(detail) + "</span>" +
+          '<span class="tl-actor">' + esc(t.actor || "") + "</span>" +
+          "</li>";
+      });
+      body.innerHTML =
+        '<div class="ev-current">' +
+        '<div class="ev-name">' + esc(ev.name) + "</div>" +
+        '<div class="ev-meta">' + esc(fmtDateTime(ev.started_at)) +
+        (ev.stopped_at ? " → " + esc(fmtDateTime(ev.stopped_at)) : " · active") + "</div>" +
+        '<div class="ev-actions">' +
+        panelButton("export", "Export archive (JSON)", "", id) +
+        panelButton("list", "All events") +
+        (state.event && state.event.id === id
+          ? panelButton("stop", "Stop…", "danger", id)
+          : !ev.stopped_at ? "" : panelButton("view", "View map", "", id)) +
+        "</div>" +
+        '<ol class="timeline">' +
+        (items || '<li class="tl-item"><span class="tl-detail">No activity recorded.</span></li>') +
+        "</ol>" +
+        "</div>";
+      return;
+    }
+
+    if (mode === "blocked") {
+      const list = (data && data.unresolved) || [];
+      let items = "";
+      list.forEach((f) => {
+        items +=
+          '<li class="ev-unresolved" data-ev="locate" data-arg="' + f.id + '">' +
+          '<span class="badge status-' + esc(f.status || "open") + '">' +
+          esc(STATUS_LABEL[f.status] || "Open") + "</span>" +
+          "<span>" + esc(f.title || "Untitled") + "</span>" +
+          '<span class="ev-un-cat">' + esc((CATEGORY[f.category] || CATEGORY.note).label) + "</span>" +
+          "</li>";
+      });
+      body.innerHTML =
+        '<div class="ev-current">' +
+        '<div class="ev-name">Cannot stop yet</div>' +
+        '<div class="ev-meta">' + list.length + " " +
+        (list.length === 1 ? "entry still needs" : "entries still need") + " to be resolved:</div>" +
+        '<ul class="ev-unresolved-list">' + items + "</ul>" +
+        '<p class="ev-hint">Click an entry to zoom to it. Set its status to “Resolved” (or delete it), then stop the event.</p>' +
+        '<div class="ev-actions">' + panelButton("list", "Back to all events") + "</div>" +
+        "</div>";
+      return;
+    }
+  }
+
+  async function startEventSubmit() {
+    const nameEl = $("#ev-name");
+    const name = nameEl ? nameEl.value.trim() : "";
+    if (!name) { toast("Give the event a name first.", true); if (nameEl) nameEl.focus(); return; }
+    const payload = { name: name };
+    const desc = $("#ev-desc");
+    if (desc && desc.value.trim()) payload.description = desc.value.trim();
+    const by = $("#ev-by");
+    if (by && by.value.trim()) payload.started_by = by.value.trim();
+    try {
+      await api("api/events", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      closeEventModal();
+      state.viewEventId = null;
+      state.viewEventName = "";
+      await refreshFeatures({ silent: true, noToast: true });
+      toast("Event “" + name + "” started — fresh map ready");
+    } catch (err) {
+      toast("Could not start event: " + err.message, true);
+    }
+  }
+
+  async function stopEventFlow(id) {
+    const ev = state.event && state.event.id === id ? state.event : null;
+    const name = ev ? ev.name : "this event";
+    if (!window.confirm(
+      "Stop event “" + name + "”?\n\nIts map and timeline are saved. " +
+      "Every entry must be resolved first.")) return;
+    try {
+      await api("api/events/" + id + "/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      toast("Event “" + name + "” stopped. Timeline saved.");
+      await refreshFeatures({ silent: true, noToast: true });
+      openEventPanel();
+    } catch (err) {
+      if (err.data && err.data.unresolved) {
+        renderEventPanel("blocked", { unresolved: err.data.unresolved });
+      } else {
+        toast("Could not stop event: " + err.message, true);
+      }
+    }
+  }
+
+  async function viewEventMap(id) {
+    let evName = "";
+    try {
+      const t = await api("api/events/" + id + "/timeline");
+      evName = t.event ? t.event.name : "";
+    } catch (_) { /* name is cosmetic */ }
+    state.viewEventId = id;
+    state.viewEventName = evName;
+    closeEventModal();
+    await refreshFeatures({ silent: true, noToast: true });
+    toast("Viewing “" + (evName || "past event") + "” — read-only");
+  }
+
+  async function returnToCurrent() {
+    state.viewEventId = null;
+    state.viewEventName = "";
+    closeEventModal();
+    await refreshFeatures({ silent: true, noToast: true });
+  }
+
+  async function exportEventArchive(id) {
+    try {
+      const [tl, fc] = await Promise.all([
+        api("api/events/" + id + "/timeline"),
+        api("api/features?event_id=" + id),
+      ]);
+      const archive = { event: tl.event, timeline: tl.timeline, features: fc };
+      const blob = new Blob([JSON.stringify(archive, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "event-" + slugify(tl.event.name) + "-" + new Date().toISOString().slice(0, 10) + ".json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      toast("Event archive exported");
+    } catch (err) {
+      toast("Could not export archive: " + err.message, true);
+    }
+  }
+
+  function slugify(text) {
+    return String(text || "event").toLowerCase().replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "").slice(0, 60) || "event";
+  }
+
+  function fmtDateTime(ts) {
+    if (!ts) return "";
+    const d = new Date(ts);
+    if (isNaN(d.getTime())) return ts;
+    return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  }
+
+  function fmtTimeShort(ts) {
+    if (!ts) return "";
+    const d = new Date(ts);
+    if (isNaN(d.getTime())) return ts;
+    const sameDay = new Date().toDateString() === d.toDateString();
+    return d.toLocaleString(undefined, sameDay
+      ? { hour: "2-digit", minute: "2-digit", second: "2-digit" }
+      : { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
   }
 
   /* ---------------- Rendering ---------------- */
@@ -475,7 +837,11 @@
     if (list.length === 0) {
       els.emptyState.textContent = state.features.length
         ? "No entries match these filters."
-        : "No entries yet. Use “Pin”, “Line”, or “Area” to add the first one.";
+        : canEditNow()
+          ? "No entries yet. Use “Pin”, “Line”, or “Area” to add the first one."
+          : (state.event
+            ? "No entries in this event yet."
+            : "No active event. Start one from the button in the top bar.");
       return;
     }
 
@@ -640,6 +1006,13 @@
     let badges = '<span class="badge status-' + esc(p.status || "open") + '">' + esc(STATUS_LABEL[p.status] || "Open") + "</span>";
     if (p.severity) badges += '<span class="badge sev-' + esc(p.severity) + '">' + esc(SEVERITY_LABEL[p.severity] || p.severity) + "</span>";
 
+    const editable = canEditNow();
+    const actions = editable
+      ? '<button class="btn primary" type="button" data-action="edit">Edit</button>' +
+        (feat.geometry.type === "Point" ? '<button class="btn" type="button" data-action="move">Move</button>' : "") +
+        '<button class="btn danger" type="button" data-action="delete">Delete</button>'
+      : '<span class="popup-readonly">Read-only event</span>';
+
     return '<div class="popup" style="--popup-color:' + meta.color + '">' +
       '<div class="popup-head"><div class="popup-cat">' + esc(meta.label) + '</div>' +
       '<h3 class="popup-title">' + esc(p.title || "Untitled") + "</h3></div>" +
@@ -651,11 +1024,7 @@
         ? '<dl class="popup-meta">' + rows.map((r) => "<dt>" + esc(r[0]) + "</dt><dd>" + esc(r[1]) + "</dd>").join("") + "</dl>"
         : "") +
       '<div class="popup-coords">' + c[1].toFixed(5) + ", " + c[0].toFixed(5) + " · " + esc(relTime(p.updated_at)) + "</div>" +
-      '<div class="popup-actions">' +
-      '<button class="btn primary" type="button" data-action="edit">Edit</button>' +
-      (feat.geometry.type === "Point" ? '<button class="btn" type="button" data-action="move">Move</button>' : "") +
-      '<button class="btn danger" type="button" data-action="delete">Delete</button>' +
-      "</div></div></div>";
+      '<div class="popup-actions">' + actions + "</div></div></div>";
   }
 
   document.addEventListener("click", (e) => {
@@ -862,6 +1231,7 @@
   }
 
   async function deleteFeature(feat) {
+    if (!ensureEditable()) return;
     const title = (feat.properties && feat.properties.title) || "this entry";
     if (!window.confirm("Delete “" + title + "”? This cannot be undone.")) return;
     try {
@@ -880,6 +1250,7 @@
 
   function startPointMode() {
     if (!state.map) return;
+    if (!ensureEditable()) return;
     stopMode();
     state.mode = "point";
     els.drawHint.hidden = false;
@@ -891,6 +1262,7 @@
 
   function startDrawMode(kind) {
     if (!state.map) return;
+    if (!ensureEditable()) return;
     stopMode();
     state.mode = kind;
     state.draft = [];
@@ -907,6 +1279,7 @@
   }
 
   function startMove(feat) {
+    if (!ensureEditable()) return;
     stopMode();
     state.mode = "move";
     state.movingId = feat.properties.id;
@@ -1072,6 +1445,38 @@
       }
     });
 
+    els.eventChip.addEventListener("click", () => openEventPanel());
+    els.eventsBtn.addEventListener("click", () => {
+      els.menuPanel.hidden = true;
+      els.menuBtn.setAttribute("aria-expanded", "false");
+      openEventPanel("list");
+    });
+    els.eventModalClose.addEventListener("click", closeEventModal);
+    $$("[data-close-event-modal]").forEach((el) => el.addEventListener("click", closeEventModal));
+    els.eventModalBody.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-ev]");
+      if (!btn) return;
+      const arg = btn.dataset.arg;
+      const action = btn.dataset.ev;
+      if (action === "stop") stopEventFlow(Number(arg));
+      else if (action === "timeline") renderEventPanel("timeline", { id: Number(arg) });
+      else if (action === "list") renderEventPanel("list");
+      else if (action === "start") renderEventPanel("start");
+      else if (action === "view") viewEventMap(Number(arg));
+      else if (action === "return") returnToCurrent();
+      else if (action === "export") exportEventArchive(Number(arg));
+      else if (action === "locate") {
+        closeEventModal();
+        focusFeature(Number(arg));
+      }
+    });
+    els.eventModalBody.addEventListener("submit", (e) => {
+      if (e.target && e.target.id === "event-start-form") {
+        e.preventDefault();
+        startEventSubmit();
+      }
+    });
+
     // Form
     els.fCategory.addEventListener("change", updateDamageVisibility);
     els.fPhoto.addEventListener("change", onPhotoChange);
@@ -1086,6 +1491,7 @@
 
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        if (!els.eventModal.hidden) { closeEventModal(); return; }
         if (!els.modal.hidden) { closeForm(); return; }
         if (!els.menuPanel.hidden) { els.menuPanel.hidden = true; return; }
         if (state.mode) { stopMode(); return; }
@@ -1125,6 +1531,7 @@
   }
 
   async function importFile() {
+    if (!ensureEditable()) return;
     const file = els.importFile.files && els.importFile.files[0];
     if (!file) return;
     try {
@@ -1265,7 +1672,7 @@
   function registerServiceWorker() {
     // Mark this shell version so the self-repair snippet in index.html knows
     // that this browser is running current code.
-    try { localStorage.setItem("eiednMapShellVersion", "3"); } catch (_) { /* ignore */ }
+    try { localStorage.setItem("eiednMapShellVersion", "4"); } catch (_) { /* ignore */ }
     if (!("serviceWorker" in navigator)) return;
     if (!/^https?:$/.test(location.protocol)) return;
     const hadController = !!navigator.serviceWorker.controller;

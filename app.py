@@ -43,6 +43,15 @@ STATUSES = {"open", "in_progress", "resolved"}
 _db_lock = threading.Lock()
 
 
+class ApiError(Exception):
+    """HTTP-aware error: handlers send status + optional extra JSON fields."""
+
+    def __init__(self, status: int, message: str, payload: dict | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.payload = payload or {}
+
+
 def utcnow() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
@@ -79,8 +88,113 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_features_category ON features(category);
             CREATE INDEX IF NOT EXISTS idx_features_updated ON features(updated_at DESC);
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                started_at TEXT NOT NULL,
+                stopped_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS timeline (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id INTEGER NOT NULL,
+                ts TEXT NOT NULL,
+                action TEXT NOT NULL,
+                actor TEXT NOT NULL DEFAULT '',
+                details TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE INDEX IF NOT EXISTS idx_timeline_event ON timeline(event_id, ts);
             """
         )
+        # Events migration: existing entries are grouped under one legacy event
+        # so history stays intact and the team keeps working without disruption.
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(features)")}
+        if "event_id" not in cols:
+            conn.execute("ALTER TABLE features ADD COLUMN event_id INTEGER")
+        orphaned = conn.execute(
+            "SELECT COUNT(*) AS n FROM features WHERE event_id IS NULL"
+        ).fetchone()["n"]
+        if orphaned:
+            first = conn.execute(
+                "SELECT MIN(created_at) AS t FROM features WHERE event_id IS NULL"
+            ).fetchone()["t"] or utcnow()
+            cur = conn.execute(
+                "INSERT INTO events (name, description, started_at) VALUES (?, ?, ?)",
+                (
+                    "Pre-event entries",
+                    "Holds entries created before named events were introduced.",
+                    first,
+                ),
+            )
+            legacy_id = int(cur.lastrowid)
+            conn.execute("UPDATE features SET event_id = ? WHERE event_id IS NULL", (legacy_id,))
+            log_timeline(
+                conn, legacy_id, "event_started", "system",
+                {"note": "migrated pre-event entries", "count": orphaned},
+            )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_features_event ON features(event_id)")
+
+
+def log_timeline(conn: sqlite3.Connection, event_id: int, action: str, actor: str, details: dict) -> None:
+    """Append to the event timeline. Caller must hold _db_lock and `conn`."""
+    conn.execute(
+        "INSERT INTO timeline (event_id, ts, action, actor, details) VALUES (?, ?, ?, ?, ?)",
+        (
+            event_id,
+            utcnow(),
+            action,
+            clean_text(actor, 120),
+            json.dumps(details or {}, ensure_ascii=False, separators=(",", ":")),
+        ),
+    )
+
+
+def get_active_event(conn: sqlite3.Connection) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM events WHERE stopped_at IS NULL ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+
+
+def get_latest_event(conn: sqlite3.Connection) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT 1").fetchone()
+
+
+def event_dict(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "description": row["description"],
+        "started_at": row["started_at"],
+        "stopped_at": row["stopped_at"],
+    }
+
+
+def event_counts(conn: sqlite3.Connection, event_id: int) -> tuple[int, int]:
+    row = conn.execute(
+        """SELECT COUNT(*) AS total,
+                  COALESCE(SUM(status != 'resolved'), 0) AS unresolved
+           FROM features WHERE event_id = ?""",
+        (event_id,),
+    ).fetchone()
+    return int(row["total"]), int(row["unresolved"])
+
+
+def event_scope(query: dict[str, list[str]]) -> int | None:
+    """Which event's features a GET should return.
+
+    ?event_id=N selects a specific event (active or past); otherwise the
+    active event, otherwise the most recent event (read-only view), else None.
+    """
+    asked = query.get("event_id", [""])[0]
+    with db() as conn:
+        if asked:
+            if not asked.isdigit():
+                raise ValueError("event_id must be a number")
+            if conn.execute("SELECT 1 FROM events WHERE id = ?", (int(asked),)).fetchone():
+                return int(asked)
+            raise ValueError("event not found")
+        ev = get_active_event(conn) or get_latest_event(conn)
+    return int(ev["id"]) if ev else None
 
 
 def clean_text(value: object, limit: int = 4000) -> str:
@@ -145,6 +259,7 @@ def feature_from_row(row: sqlite3.Row, base_url: str) -> dict:
 
     props = {
         "id": row["id"],
+        "event_id": row["event_id"],
         "title": row["title"],
         "category": row["category"],
         "severity": row["severity"],
@@ -181,6 +296,7 @@ def row_values(payload: dict) -> dict:
 
     known = {
         "id",
+        "event_id",
         "title",
         "category",
         "severity",
@@ -210,22 +326,31 @@ def row_values(payload: dict) -> dict:
     }
 
 
-def insert_feature(payload: dict) -> int:
+def insert_feature(payload: dict, log: bool = True) -> int:
     values = row_values(payload)
     now = utcnow()
     with _db_lock, db() as conn:
+        ev = get_active_event(conn)
+        if ev is None:
+            raise ApiError(409, "No event is active. Start an event before adding entries.")
         cur = conn.execute(
             """
             INSERT INTO features
                 (geom_type, geometry, title, category, severity, status,
-                 description, address, reporter, photo, properties, created_at, updated_at)
+                 description, address, reporter, photo, properties, created_at, updated_at, event_id)
             VALUES
                 (:geom_type, :geometry, :title, :category, :severity, :status,
-                 :description, :address, :reporter, :photo, :properties, :created_at, :updated_at)
+                 :description, :address, :reporter, :photo, :properties, :created_at, :updated_at, :event_id)
             """,
-            {**values, "created_at": now, "updated_at": now},
+            {**values, "created_at": now, "updated_at": now, "event_id": ev["id"]},
         )
-        return int(cur.lastrowid)
+        feature_id = int(cur.lastrowid)
+        if log:
+            log_timeline(
+                conn, ev["id"], "feature_created", values["reporter"],
+                {"id": feature_id, "title": values["title"], "category": values["category"]},
+            )
+        return feature_id
 
 
 def update_feature(feature_id: int, payload: dict) -> bool:
@@ -233,10 +358,16 @@ def update_feature(feature_id: int, payload: dict) -> bool:
     now = utcnow()
     old_photo = ""
     with _db_lock, db() as conn:
-        row = conn.execute("SELECT photo FROM features WHERE id = ?", (feature_id,)).fetchone()
+        row = conn.execute(
+            "SELECT photo, event_id, status, title, category FROM features WHERE id = ?",
+            (feature_id,),
+        ).fetchone()
         if not row:
             return False
         old_photo = row["photo"] or ""
+        ev = get_active_event(conn)
+        if ev is None or ev["id"] != row["event_id"]:
+            raise ApiError(409, "This entry belongs to a stopped event and can no longer be edited.")
         cur = conn.execute(
             """
             UPDATE features SET
@@ -257,6 +388,22 @@ def update_feature(feature_id: int, payload: dict) -> bool:
             {**values, "updated_at": now, "id": feature_id},
         )
         changed = cur.rowcount > 0
+        if changed:
+            action = (
+                "feature_resolved"
+                if row["status"] != "resolved" and values["status"] == "resolved"
+                else "feature_updated"
+            )
+            log_timeline(
+                conn, ev["id"], action, values["reporter"],
+                {
+                    "id": feature_id,
+                    "title": values["title"],
+                    "category": values["category"],
+                    "from_status": row["status"],
+                    "to_status": values["status"],
+                },
+            )
     if changed and old_photo and old_photo != values["photo"]:
         delete_photo_file(old_photo)
     return changed
@@ -271,6 +418,10 @@ def get_feature(feature_id: int, base_url: str) -> dict | None:
 def list_features(base_url: str, query: dict[str, list[str]]) -> dict:
     where = []
     args: list[object] = []
+    event_id = event_scope(query)
+    if event_id is not None:
+        where.append("event_id = ?")
+        args.append(event_id)
     category = query.get("category", [""])[0]
     status = query.get("status", [""])[0]
     if category:
@@ -368,6 +519,16 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/stats":
                 self.handle_stats()
                 return
+            if path == "/api/event":
+                self.handle_current_event()
+                return
+            if path == "/api/events":
+                self.handle_list_events()
+                return
+            match = re.match(r"^/api/events/(\d+)/timeline$", path)
+            if match:
+                self.handle_event_timeline(int(match.group(1)))
+                return
             if path == "/api/health":
                 self.send_json({"ok": True, "service": "eiedn-map", "time": utcnow()})
                 return
@@ -393,6 +554,8 @@ class Handler(BaseHTTPRequestHandler):
             static_path = path.lstrip("/")
             cache = static_path.startswith(("vendor/", "fonts/", "sprites/"))
             self.serve_file(STATIC_DIR / static_path, cache=cache)
+        except ApiError as exc:
+            self.send_json({**exc.payload, "error": str(exc)}, exc.status)
         except ValueError as exc:
             self.send_error_json(400, str(exc))
         except (BrokenPipeError, ConnectionResetError):
@@ -408,6 +571,13 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
         try:
+            if path == "/api/events":
+                self.handle_start_event()
+                return
+            match = re.match(r"^/api/events/(\d+)/stop$", path)
+            if match:
+                self.handle_stop_event(int(match.group(1)))
+                return
             if path == "/api/features":
                 feature_id = insert_feature(self.read_json())
                 self.send_json(get_feature(feature_id, self.base_url()), 201)
@@ -421,6 +591,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"name": name, "url": f"photos/{name}"}, 201)
                 return
             self.send_error_json(404, "not found")
+        except ApiError as exc:
+            self.send_json({**exc.payload, "error": str(exc)}, exc.status)
         except (ValueError, binascii.Error) as exc:
             self.send_error_json(400, str(exc))
         except (BrokenPipeError, ConnectionResetError):
@@ -441,6 +613,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_error_json(404, "feature not found")
                 return
             self.send_error_json(404, "not found")
+        except ApiError as exc:
+            self.send_json({**exc.payload, "error": str(exc)}, exc.status)
         except ValueError as exc:
             self.send_error_json(400, str(exc))
         except (BrokenPipeError, ConnectionResetError):
@@ -456,17 +630,36 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/features/"):
                 feature_id = int(path.rsplit("/", 1)[1])
                 with _db_lock, db() as conn:
-                    row = conn.execute("SELECT photo FROM features WHERE id = ?", (feature_id,)).fetchone()
+                    row = conn.execute(
+                        "SELECT photo, event_id, title, category, status FROM features WHERE id = ?",
+                        (feature_id,),
+                    ).fetchone()
                     if not row:
                         self.send_error_json(404, "feature not found")
                         return
-                    photo = row["photo"] or ""
+                    ev = get_active_event(conn)
+                    if ev is None or ev["id"] != row["event_id"]:
+                        raise ApiError(
+                            409, "This entry belongs to a stopped event and can no longer be deleted."
+                        )
                     conn.execute("DELETE FROM features WHERE id = ?", (feature_id,))
+                    log_timeline(
+                        conn, ev["id"], "feature_deleted", "",
+                        {
+                            "id": feature_id,
+                            "title": row["title"],
+                            "category": row["category"],
+                            "status": row["status"],
+                        },
+                    )
+                    photo = row["photo"] or ""
                 if photo:
                     delete_photo_file(photo)
                 self.send_json({"ok": True})
                 return
             self.send_error_json(404, "not found")
+        except ApiError as exc:
+            self.send_json({**exc.payload, "error": str(exc)}, exc.status)
         except ValueError as exc:
             self.send_error_json(400, str(exc))
         except Exception as exc:  # pragma: no cover
@@ -474,20 +667,28 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error_json(500, "internal server error")
 
     def handle_stats(self) -> None:
+        query = parse_qs(urlparse(self.path).query)
+        scope = event_scope(query)
+        clause = " WHERE event_id = ?" if scope is not None else ""
+        scope_args: list[object] = [scope] if scope is not None else []
         with db() as conn:
             by_category = {
                 row["category"]: row["n"]
                 for row in conn.execute(
-                    "SELECT category, COUNT(*) AS n FROM features GROUP BY category"
+                    f"SELECT category, COUNT(*) AS n FROM features{clause} GROUP BY category",
+                    scope_args,
                 )
             }
             by_status = {
                 row["status"]: row["n"]
                 for row in conn.execute(
-                    "SELECT status, COUNT(*) AS n FROM features GROUP BY status"
+                    f"SELECT status, COUNT(*) AS n FROM features{clause} GROUP BY status",
+                    scope_args,
                 )
             }
-            total = conn.execute("SELECT COUNT(*) AS n FROM features").fetchone()["n"]
+            total = conn.execute(
+                f"SELECT COUNT(*) AS n FROM features{clause}", scope_args
+            ).fetchone()["n"]
         self.send_json({"total": total, "by_category": by_category, "by_status": by_status})
 
     def handle_import(self) -> None:
@@ -502,17 +703,151 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("FeatureCollection.features must be a list")
         if len(features) > 5000:
             raise ValueError("import is limited to 5000 features at a time")
+        with _db_lock, db() as conn:
+            ev = get_active_event(conn)
+            if ev is None:
+                raise ApiError(409, "No event is active. Start an event before importing.")
+            event_id, event_name = int(ev["id"]), ev["name"]
         inserted = 0
         errors = []
         for index, feature in enumerate(features):
             try:
                 if not isinstance(feature, dict):
                     raise ValueError("feature is not an object")
-                insert_feature(feature)
+                insert_feature(feature, log=False)
                 inserted += 1
             except ValueError as exc:
                 errors.append({"index": index, "error": str(exc)})
+        if inserted:
+            with _db_lock, db() as conn:
+                log_timeline(
+                    conn, event_id, "features_imported", "",
+                    {"event": event_name, "attempted": len(features), "inserted": inserted},
+                )
         self.send_json({"inserted": inserted, "errors": errors[:50]})
+
+    def handle_current_event(self) -> None:
+        with db() as conn:
+            ev = get_active_event(conn)
+            if ev:
+                total, unresolved = event_counts(conn, int(ev["id"]))
+                self.send_json(
+                    {"event": event_dict(ev), "total": total, "unresolved": unresolved}
+                )
+                return
+            last = get_latest_event(conn)
+            self.send_json(
+                {
+                    "event": None,
+                    "total": 0,
+                    "unresolved": 0,
+                    "last": event_dict(last) if last else None,
+                }
+            )
+
+    def handle_list_events(self) -> None:
+        with db() as conn:
+            counts = {
+                int(row["event_id"]): (int(row["total"]), int(row["unresolved"]))
+                for row in conn.execute(
+                    """SELECT event_id, COUNT(*) AS total,
+                              COALESCE(SUM(status != 'resolved'), 0) AS unresolved
+                       FROM features GROUP BY event_id"""
+                )
+            }
+            events = []
+            for row in conn.execute("SELECT * FROM events ORDER BY id DESC"):
+                total, unresolved = counts.get(int(row["id"]), (0, 0))
+                item = event_dict(row)
+                item["active"] = row["stopped_at"] is None
+                item["total"] = total
+                item["unresolved"] = unresolved
+                events.append(item)
+        self.send_json({"events": events})
+
+    def handle_start_event(self) -> None:
+        payload = self.read_json()
+        name = clean_text(payload.get("name"), 200)
+        if not name:
+            raise ValueError("Give the event a name (for example: Ice Storm 2026)")
+        description = clean_text(payload.get("description"), 2000)
+        actor = clean_text(payload.get("started_by"), 120)
+        with _db_lock, db() as conn:
+            active = get_active_event(conn)
+            if active is not None:
+                raise ApiError(
+                    409,
+                    "The event " + active["name"] + " is already active. Stop it before starting another.",
+                )
+            cur = conn.execute(
+                "INSERT INTO events (name, description, started_at) VALUES (?, ?, ?)",
+                (name, description, utcnow()),
+            )
+            event_id = int(cur.lastrowid)
+            log_timeline(conn, event_id, "event_started", actor, {"name": name})
+            row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+        self.send_json({"event": event_dict(row)}, 201)
+
+    def handle_stop_event(self, event_id: int) -> None:
+        payload: dict = {}
+        if int(self.headers.get("Content-Length") or 0) > 0:
+            try:
+                payload = self.read_json()
+            except ValueError:
+                payload = {}
+        actor = clean_text(payload.get("stopped_by"), 120)
+        with _db_lock, db() as conn:
+            row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+            if not row:
+                self.send_error_json(404, "event not found")
+                return
+            if row["stopped_at"]:
+                raise ApiError(409, "This event is already stopped.")
+            unresolved = conn.execute(
+                """SELECT id, title, category, status FROM features
+                   WHERE event_id = ? AND status != 'resolved' ORDER BY id""",
+                (event_id,),
+            ).fetchall()
+            if unresolved:
+                raise ApiError(
+                    409,
+                    "Cannot stop the event: " + str(len(unresolved))
+                    + " of its entries are not resolved.",
+                    {"unresolved": [dict(r) for r in unresolved]},
+                )
+            now = utcnow()
+            conn.execute("UPDATE events SET stopped_at = ? WHERE id = ?", (now, event_id))
+            total, _ = event_counts(conn, event_id)
+            log_timeline(
+                conn, event_id, "event_stopped", actor,
+                {"name": row["name"], "total": total},
+            )
+            row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+        self.send_json({"event": event_dict(row)})
+
+    def handle_event_timeline(self, event_id: int) -> None:
+        with db() as conn:
+            row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+            if not row:
+                self.send_error_json(404, "event not found")
+                return
+            entries = []
+            for t in conn.execute(
+                "SELECT * FROM timeline WHERE event_id = ? ORDER BY ts, id", (event_id,)
+            ):
+                try:
+                    details = json.loads(t["details"])
+                except json.JSONDecodeError:
+                    details = {}
+                entries.append(
+                    {
+                        "ts": t["ts"],
+                        "action": t["action"],
+                        "actor": t["actor"],
+                        "details": details,
+                    }
+                )
+        self.send_json({"event": event_dict(row), "timeline": entries})
 
     def serve_photo(self, name: str) -> None:
         safe = Path(name).name

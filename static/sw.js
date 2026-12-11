@@ -7,7 +7,7 @@
    always picked up when the device is online. The cache is only a fallback
    for true offline use. Vendor assets are cache-first because they are
    versioned and immutable. */
-const CACHE = "eiedn-map-shell-v3";
+const CACHE = "eiedn-map-shell-v4";
 const SCOPE = self.registration.scope;
 const SHELL = [
   "",

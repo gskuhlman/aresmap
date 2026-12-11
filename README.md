@@ -28,9 +28,34 @@ the browser.
   itself still runs over plain HTTP on the LAN).
 - County boundary overlay, scale bar, coordinates readout, and browser geolocation.
 - Auto-refresh every 25 seconds so the team sees each other's edits.
+- **Named events:** start an event to begin a fresh map; stopping requires every
+  entry to be resolved first. Each event keeps a permanent timeline and its
+  entries stay viewable (read-only) after it is stopped.
 
 Authentication is **not** implemented yet. Treat this as a trusted LAN/AREDN
 team map. Do not expose port `8090` or `/map/` directly to the public internet.
+
+## Events
+
+Field work is organized into **named events** (activations, drills, storms).
+The button at the top of the page always shows the current state:
+
+- **Start an event** — give it a name (and optionally a description and who
+  started it). The map begins fresh; previous events are untouched.
+- While an event is active, all new pins, lines, areas, photos, and imports
+  belong to it. Only one event can be active at a time.
+- **Stop an event** — allowed only when *every* entry in it has status
+  **Resolved**. If any are still open or in progress, the map lists exactly
+  which ones are blocking closure; click one to zoom to it.
+- Stopped events become read-only and their entries remain on the map for
+  review. Editing or deleting a stopped event's entries is refused by the API.
+- **Timeline** — every event keeps a log (started/stopped, entries added,
+  updated, resolved, deleted, imports) with times and reporters.
+  **Export archive** downloads one JSON file with the event, its timeline,
+  and its features — useful for after-action reports.
+
+The 25-second auto-refresh also picks up event changes made by other
+operators (an event started or stopped elsewhere updates within seconds).
 
 ## Install as a service
 
@@ -195,15 +220,20 @@ All endpoints are relative to the app root (`/` or `/map/`).
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `api/health` | Liveness check |
-| GET | `api/stats` | Counts by category and status |
-| GET | `api/features` | GeoJSON FeatureCollection |
+| GET | `api/event` | Currently active event + counts (or the latest one) |
+| GET | `api/events` | All events with entry/unresolved counts |
+| POST | `api/events` | Start an event (`{name, description?, started_by?}`) |
+| POST | `api/events/{id}/stop` | Stop an event; 409 with an `unresolved` list if entries remain |
+| GET | `api/events/{id}/timeline` | Event details + timeline entries |
+| GET | `api/features` | GeoJSON FeatureCollection for the active (or `?event_id=`) event |
 | GET | `api/features/{id}` | One feature |
-| POST | `api/features` | Create a feature |
-| PUT | `api/features/{id}` | Replace a feature |
-| DELETE | `api/features/{id}` | Delete a feature |
-| POST | `api/import` | Import a Feature or FeatureCollection |
+| POST | `api/features` | Create a feature (requires an active event) |
+| PUT | `api/features/{id}` | Replace a feature (refused for stopped events) |
+| DELETE | `api/features/{id}` | Delete a feature (refused for stopped events) |
+| POST | `api/import` | Import a Feature or FeatureCollection (goes to the active event) |
 | POST | `api/photos` | Upload a base64 image data URL |
-| GET | `api/export.geojson` | Download all features as GeoJSON |
+| GET | `api/export.geojson` | Download the event's features as GeoJSON |
+| GET | `api/stats` | Counts by category and status for the event scope |
 
 Example:
 
